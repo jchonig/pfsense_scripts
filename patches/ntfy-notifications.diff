@@ -1,0 +1,247 @@
+# ntfy notifications for pfSense CE
+# pfSense commit: 9363ac5b8651a1c7a333180425ce7719070f95f9
+# Apply with System Patches: Path Strip 2, Base Directory /
+diff --git a/src/etc/inc/notices.inc b/src/etc/inc/notices.inc
+index 799ffa6..d0d033d 100644
+--- a/src/etc/inc/notices.inc
++++ b/src/etc/inc/notices.inc
+@@ -104,8 +104,8 @@ function notices_setup() {
+  * INPUTS
+  *	 $id, $notice, $category, $url, $priority, $local_only
+  * RESULT
+- *   Files a notice and kicks off the various alerts, smtp, telegram, pushover, system log, LED's, etc.
+- *   If $local_only is true then the notice is not sent to external places (smtp, telegram, pushover)
++ *   Files a notice and kicks off the various alerts, smtp, telegram, pushover, slack, ntfy, system log, LED's, etc.
++ *   If $local_only is true then the notice is not sent to external places (smtp, telegram, pushover, slack, ntfy)
+  ******/
+ function file_notice($id, $notice, $category = "General", $url = "", $priority = 1, $local_only = false) {
+ 	/*
+@@ -643,11 +643,61 @@ function notify_via_slack($message, $force = false) {
+ 	return $err_msg;
+ }
+ 
+-function curl_post_notification($url, $data = []) {
++/****f* notices/notify_via_ntfy
++ * NAME
++ *   notify_via_ntfy
++ * INPUTS
++ *	 notification string to publish to an ntfy topic
++ * RESULT
++ *   returns NULL if message was sent
++ ******/
++
++function notify_via_ntfy($message, $force = false) {
++	if ((!config_path_enabled('notifications/ntfy', 'enabled') && (!$force)) ||
++	    empty(config_get_path('notifications/ntfy/topic'))) {
++		if ($force) {
++			return gettext("Unable to test ntfy notification without a Topic set");
++		}
++		return;
++	}
++
++	$server = config_get_path('notifications/ntfy/server');
++	if (empty($server)) {
++		$server = 'https://ntfy.sh';
++	}
++	$url = rtrim($server, '/') . '/' . rawurlencode(config_get_path('notifications/ntfy/topic'));
++
++	$headers = array(
++		"Title: " . config_get_path('system/hostname') . '.' . config_get_path('system/domain'),
++		"Priority: " . config_get_path('notifications/ntfy/priority', '3')
++	);
++	$token = config_get_path('notifications/ntfy/token');
++	if (!empty($token)) {
++		$headers[] = "Authorization: Bearer {$token}";
++	}
++
++	$err_msg = null;
++	$result = json_decode(curl_post_notification($url, $message, $headers), true);
++	if (is_array($result)) {
++		if (empty($result['id'])) {
++			$err_msg = sprintf(gettext("Failed to send ntfy notification. Error received was: %s"), $result['error']);
++			logger(LOG_ERR, $err_msg, LOG_PREFIX_NOTICE);
++		}
++	} else {
++		$err_msg = gettext("ntfy server did not return data in expected format!");
++		logger(LOG_ERR, $err_msg, LOG_PREFIX_NOTICE);
++	}
++	return $err_msg;
++}
++
++function curl_post_notification($url, $data = [], $headers = []) {
+ 	$conn = curl_init($url);
+ 	if (!empty($data)) {
+ 		curl_setopt($conn, CURLOPT_POSTFIELDS, $data);
+ 	}
++	if (!empty($headers)) {
++		curl_setopt($conn, CURLOPT_HTTPHEADER, $headers);
++	}
+ 	curl_setopt($conn, CURLOPT_SSL_VERIFYPEER, true);
+ 	curl_setopt($conn, CURLOPT_FRESH_CONNECT,  true);
+ 	curl_setopt($conn, CURLOPT_RETURNTRANSFER, true);
+@@ -663,4 +713,5 @@ function notify_all_remote($msg) {
+ 	notify_via_telegram($msg);
+ 	notify_via_pushover($msg);
+ 	notify_via_slack($msg);
++	notify_via_ntfy($msg);
+ }
+diff --git a/src/usr/local/pfSense/include/www/system_advanced_notifications.inc b/src/usr/local/pfSense/include/www/system_advanced_notifications.inc
+index 851a50a..8917a10 100644
+--- a/src/usr/local/pfSense/include/www/system_advanced_notifications.inc
++++ b/src/usr/local/pfSense/include/www/system_advanced_notifications.inc
+@@ -124,6 +124,23 @@ function getAdvancedNotifications($json = false) {
+ 		$nconfig['slack_channel'] = config_get_path('notifications/slack/channel');
+ 	}
+ 
++	// ntfy
++	$nconfig['enable_ntfy'] = config_path_enabled('notifications/ntfy', 'enabled');
++
++	if (config_get_path('notifications/ntfy/server')) {
++		$nconfig['ntfy_server'] = config_get_path('notifications/ntfy/server');
++	}
++
++	if (config_get_path('notifications/ntfy/topic')) {
++		$nconfig['ntfy_topic'] = config_get_path('notifications/ntfy/topic');
++	}
++
++	if (config_get_path('notifications/ntfy/token')) {
++		$nconfig['ntfy_token'] = config_get_path('notifications/ntfy/token');
++	}
++
++	$nconfig['ntfy_priority'] = config_get_path('notifications/ntfy/priority', '3');
++
+ 	return $json? json_encode($nconfig):$nconfig;
+ }
+ 
+@@ -137,8 +154,9 @@ function saveAdvancedNotifications($post, $json = false) {
+ 	$testtelegram = isset($post['test-telegram']);
+ 	$testpushover = isset($post['test-pushover']);
+ 	$testslack = isset($post['test-slack']);
++	$testntfy = isset($post['test-ntfy']);
+ 
+-	if (isset($post['save']) || $testsmtp || $testtelegram || $testpushover || $testslack) {
++	if (isset($post['save']) || $testsmtp || $testtelegram || $testpushover || $testslack || $testntfy) {
+ 
+ 		// General Settings
+ 		config_set_path('notifications/certexpire/enable', (($post['cert_enable_notify'] == "yes") ? "enabled" : "disabled"));
+@@ -293,7 +311,34 @@ function saveAdvancedNotifications($post, $json = false) {
+ 			$input_errors[] = gettext("The Slack Channel name must be 80 characters or less.");
+ 		}
+ 
+-		if (!$input_errors && !$testsmtp && !$testtelegram && !$testpushover && !$testslack) {
++		// ntfy
++		config_set_path('notifications/ntfy/enabled', (($post['enable_ntfy'] == "yes") ? true : false));
++
++		if (!empty($post['ntfy_server']) && !is_URL($post['ntfy_server'], true)) {
++			$input_errors[] = gettext("The ntfy Server must be an http:// or https:// URL.");
++		} else {
++			config_set_path('notifications/ntfy/server', $post['ntfy_server']);
++		}
++
++		if (!empty($post['ntfy_topic']) && !preg_match('/^[-_A-Za-z0-9]{1,64}$/', $post['ntfy_topic'])) {
++			$input_errors[] = gettext("The ntfy Topic may only contain letters, numbers, hyphens, and underscores, and must be 64 characters or less.");
++		} else {
++			config_set_path('notifications/ntfy/topic', $post['ntfy_topic']);
++		}
++
++		if (!empty($post['ntfy_token']) && !preg_match('/^[A-Za-z0-9_]+$/', $post['ntfy_token'])) {
++			$input_errors[] = gettext("The ntfy Access Token may only contain letters, numbers, and underscores.");
++		} else {
++			config_set_path('notifications/ntfy/token', $post['ntfy_token']);
++		}
++
++		if (!array_key_exists($post['ntfy_priority'], array_fill_keys(range(1,5),''))) {
++			$input_errors[] = gettext("Please select a valid ntfy message priority.");
++		} else {
++			config_set_path('notifications/ntfy/priority', $post['ntfy_priority']);
++		}
++
++		if (!$input_errors && !$testsmtp && !$testtelegram && !$testpushover && !$testslack && !$testntfy) {
+ 			write_config("Notifications Advanced Settings saved");
+ 
+ 			if (!$json) {
+@@ -351,6 +396,17 @@ function saveAdvancedNotifications($post, $json = false) {
+ 		}
+ 	}
+ 
++	if ($testntfy) {
++		// Send test message via ntfy
++		$test_result = notify_via_ntfy(sprintf(gettext("This is an ntfy test message from %s. It is safe to ignore this message."), g_get('product_label')), true);
++		if (empty($test_result)) {
++			$test_result = gettext("ntfy testing message successfully sent");
++			$test_class = 'success';
++		} else {
++			$test_class = 'danger';
++		}
++	}
++
+ 	$rv['pconfig'] = $post;
+ 	$rv['test_result'] = $test_result;
+ 	$rv['test_class'] = $test_class;
+diff --git a/src/usr/local/www/system_advanced_notifications.php b/src/usr/local/www/system_advanced_notifications.php
+index abaea34..6e8b71a 100644
+--- a/src/usr/local/www/system_advanced_notifications.php
++++ b/src/usr/local/www/system_advanced_notifications.php
+@@ -365,6 +365,62 @@ $section->addInput(new Form_Button(
+ 
+ $form->add($section);
+ 
++$section = new Form_Section('ntfy');
++
++$section->addInput(new Form_Checkbox(
++	'enable_ntfy',
++	'Enable ntfy',
++	'Enable ntfy Notifications',
++	$pconfig['enable_ntfy']
++	))->setHelp('Check this option to enable ntfy notifications. <br>Notifications are published to a topic on ntfy.sh or a self-hosted ntfy server. <a href="https://docs.ntfy.sh/publish/" target="_blank">Publishing documentation.</a>');
++
++$section->addInput(new Form_Input(
++	'ntfy_server',
++	'Server URL',
++	'text',
++	$pconfig['ntfy_server'],
++	['placeholder' => 'https://ntfy.sh']
++))->setHelp('Enter the base URL of the ntfy server. Leave empty to use https://ntfy.sh.');
++
++$section->addInput(new Form_Input(
++	'ntfy_topic',
++	'Topic',
++	'text',
++	$pconfig['ntfy_topic'],
++	['placeholder' => 'pfsense-alerts']
++))->setHelp('Enter the topic to publish notifications to. Topics on ntfy.sh are public unless reserved, so choose a name that is hard to guess.');
++
++$section->addInput(new Form_Input(
++	'ntfy_token',
++	'Access Token',
++	'text',
++	$pconfig['ntfy_token'],
++	['placeholder' => 'tk_AgQdq7mVBoFD37zQVN29RhuMzNIz2']
++))->setHelp('Enter an access token if the topic requires authentication. Leave empty for anonymous publishing.');
++
++$section->addInput(new Form_Select(
++	'ntfy_priority',
++	'Message Priority',
++	$pconfig['ntfy_priority'],
++	array(
++		"3" => "Default Priority",
++		"1" => "Min Priority - No vibration or sound",
++		"2" => "Low Priority - No vibration or sound",
++		"4" => "High Priority - Long vibration burst",
++		"5" => "Max Priority - Really long vibration bursts",
++	)
++))->setHelp('Select message priority. <a href="https://docs.ntfy.sh/publish/#message-priority" target="_blank">Message Priority documentation.</a>');
++
++$section->addInput(new Form_Button(
++	'test-ntfy',
++	'Test ntfy Settings',
++	null,
++	'fa-solid fa-paper-plane'
++))->addClass('btn-info')->setHelp('A test notification will be sent even if the service is '.
++	'not enabled.  The last SAVED values will be used, not necessarily the values displayed here.');
++
++$form->add($section);
++
+ print($form);
+ 
+ include("foot.inc");
